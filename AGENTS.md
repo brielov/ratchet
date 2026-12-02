@@ -81,10 +81,14 @@ Run these before handing work back when code changes:
 
 ```sh
 bun test
-bun x tsc --noEmit
-bun x oxlint .
-bun x oxfmt --check src
+bun check
+bun x oxlint
+bun fmt --check
 ```
+
+- `bun check` is Bun's built-in type checker (same errors as `tsc`); `typescript` is not a dependency.
+- `bun fmt` is Bun's built-in formatter. It reads `.oxfmtrc.json` and prints what oxfmt prints, so keep that file even though `oxfmt` itself is not installed. `sortImports` there groups the runtime (`bun`, `bun:*`, `node:*`) first and the project's own files after.
+- oxlint stays the linter, with type-aware rules (`typeAware`, `typeCheck`, `typescript/no-deprecated`) through `oxlint-tsgolint`. `bun lint` reads `.oxlintrc.json` too, but it is only in canary builds; switch once it ships in a stable release.
 
 `bun test` alone covers SQLite. For changes to SQL behavior, also run the suite against real servers:
 

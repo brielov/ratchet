@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+
 import { containsSql, splitSqliteStatements } from "./statements.ts";
 
 test("splits plain statements and drops blank ones", () => {

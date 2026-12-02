@@ -11,7 +11,7 @@ ratchet is not published to npm. Install it directly from GitHub and pin to
 a tag:
 
 ```sh
-bun add github:brielov/ratchet#v0.5.0
+bun add github:brielov/ratchet#v0.5.1
 ```
 
 > Requires Bun 1.4.0 or newer. There is no Node fallback by design. Bun 1.3.x
@@ -22,6 +22,7 @@ bun add github:brielov/ratchet#v0.5.0
 
 ```ts
 import { SQL } from "bun";
+
 import { migrate } from "ratchet";
 
 const sql = new SQL();
@@ -55,6 +56,7 @@ schema needs one, load it on a `bun:sqlite` `Database` and pass that instead.
 
 ```ts
 import { Database } from "bun:sqlite";
+
 import { migrate } from "ratchet";
 
 const db = new Database("app.db");
@@ -108,6 +110,7 @@ kept as `cause`:
 
 ```ts
 import { SQL } from "bun";
+
 import { MigrationError, RatchetError, migrate } from "ratchet";
 
 try {
@@ -220,6 +223,6 @@ ratchet calls `new SQL()` and lets Bun pick up `DATABASE_URL`, `POSTGRES_URL`,
 - `migrate` resolves to `{ applied, alreadyApplied }`. `skipped` was renamed
   and `directory` / `table` are no longer echoed back.
 - `getMigrationStatus` returns `{ files, records, pending, changed, missing,
-outOfOrder }`. `applied` was renamed to `records`, `tableOk`, `tableError`,
+  outOfOrder }`. `applied` was renamed to `records`, `tableOk`, `tableError`,
   `directory` and `table` are gone, and each record's `applied_at` is now
   `appliedAt`, always a `Date`.

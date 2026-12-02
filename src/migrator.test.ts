@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 import { MigrationError, RatchetError } from "./errors.ts";
 import {
   createMigrationFile,
@@ -102,7 +103,7 @@ for (const [name, url] of [
           }
           await reserved`SET FOREIGN_KEY_CHECKS = 1`;
         } finally {
-          reserved.release();
+          await reserved.release();
         }
       }),
     sleep: "SELECT SLEEP(0.2);",

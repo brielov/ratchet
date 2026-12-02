@@ -8,6 +8,7 @@
 
 import type { SQL } from "bun";
 import { Database } from "bun:sqlite";
+
 import { RatchetError } from "./errors.ts";
 
 export type Dialect = "postgres" | "mysql" | "sqlite";
@@ -62,7 +63,7 @@ function fromBunSql(client: SQL, dialect: Dialect): Connection {
       try {
         return await fn(fromBunSql(reserved, dialect));
       } finally {
-        reserved.release();
+        await reserved.release();
       }
     },
   };

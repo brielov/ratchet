@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+
 import { connectionOf } from "./connection.ts";
 
 test("queues sessions on one bun:sqlite handle, even after a failed one", async () => {

@@ -2,6 +2,8 @@
 
 import { SQL } from "bun";
 import { parseArgs } from "node:util";
+
+import { MigrationError } from "./errors.ts";
 import {
   createMigrationFile,
   DEFAULT_DIRECTORY,
@@ -10,7 +12,6 @@ import {
   migrate,
   type MigrationStatus,
 } from "./migrator.ts";
-import { MigrationError } from "./errors.ts";
 
 type CliConfig = {
   command?: string;
