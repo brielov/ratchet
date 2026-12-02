@@ -1,6 +1,9 @@
 import { Glob, type SQL } from "bun";
+import type { Database } from "bun:sqlite";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { connectionOf, Identifier, type Connection, type Dialect } from "./connection.ts";
+import { MigrationError, RatchetError } from "./errors.ts";
 import { containsSql, splitSqliteStatements } from "./statements.ts";
 
 export const DEFAULT_DIRECTORY = "migrations";
@@ -11,6 +14,11 @@ const FILE_PATTERN = /^(\d+)_.+\.sql$/;
 const SQLITE_BUSY_TIMEOUT_MS = 30_000;
 // GET_LOCK has no portable "wait forever": MySQL accepts -1, MariaDB returns NULL.
 const MYSQL_LOCK_TIMEOUT_SECONDS = 365 * 24 * 60 * 60;
+
+// Cleanup after a run (unlocking, restoring busy_timeout) must not replace the
+// run's own result or error. A failure there almost always means the
+// connection died, and the lock or setting went with it.
+const ignoreCleanupError = () => {};
 
 export type MigrateOptions = {
   table?: string;
@@ -54,8 +62,6 @@ export type CreateMigrationResult = {
   name: string;
 };
 
-type Dialect = "postgres" | "mysql" | "sqlite";
-
 type Migration = MigrationFile & {
   version: bigint;
   sql: string;
@@ -72,44 +78,23 @@ type Plan = {
   outOfOrder: Migration[];
 };
 
-export class RatchetError extends Error {
-  override name = "RatchetError";
-}
-
-/**
- * Thrown when a migration file fails to execute. That file's transaction was
- * rolled back; the files listed in `applied` were committed before it. The
- * original database error is available as `cause`.
- */
-export class MigrationError extends RatchetError {
-  override name = "MigrationError";
-  readonly migration: string;
-  readonly applied: string[];
-
-  constructor(migration: string, applied: string[], message: string, cause: unknown) {
-    super(message, { cause });
-    this.migration = migration;
-    this.applied = applied;
-  }
-}
-
 /**
  * Applies every pending migration in `directory`, in version order, one
  * transaction per file. Concurrent callers against the same database are
- * serialized with a database lock. Does not close `sql`.
+ * serialized with a database lock. `db` is a Bun.SQL client or, for SQLite
+ * extensions, a bun:sqlite Database. Does not close `db`.
  */
 export async function migrate(
-  sql: SQL,
+  db: SQL | Database,
   directory = DEFAULT_DIRECTORY,
   options: MigrateOptions = {},
 ): Promise<MigrateResult> {
   const table = normalizeTable(options.table);
-  const dialect = dialectOf(sql);
   const migrations = await readMigrations(directory);
 
-  return withMigrationLock(sql, dialect, table, async (conn) => {
-    await conn`
-      CREATE TABLE IF NOT EXISTS ${conn(table)} (
+  return withMigrationLock(connectionOf(db), table, async (conn) => {
+    await conn.query`
+      CREATE TABLE IF NOT EXISTS ${new Identifier(table)} (
         name VARCHAR(255) PRIMARY KEY,
         checksum VARCHAR(64) NOT NULL,
         applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -125,11 +110,11 @@ export async function migrate(
     for (const migration of plan.pending) {
       let ran: boolean;
       try {
-        ran = await applyMigration(conn, dialect, table, migration);
+        ran = await applyMigration(conn, table, migration);
       } catch (error) {
         throw error instanceof RatchetError
           ? error
-          : migrationError(migration, applied, dialect, error);
+          : migrationError(migration, applied, conn.dialect, error);
       }
       (ran ? applied : alreadyApplied).push(migration.name);
     }
@@ -143,14 +128,14 @@ export async function migrate(
  * either. A missing metadata table is reported as nothing applied.
  */
 export async function getMigrationStatus(
-  sql: SQL,
+  db: SQL | Database,
   directory = DEFAULT_DIRECTORY,
   options: MigrateOptions = {},
 ): Promise<MigrationStatus> {
   const table = normalizeTable(options.table);
-  const dialect = dialectOf(sql);
+  const conn = connectionOf(db);
   const migrations = await readMigrations(directory);
-  const records = (await tableExists(sql, dialect, table)) ? await readRecords(sql, table) : [];
+  const records = (await tableExists(conn, table)) ? await readRecords(conn, table) : [];
   const plan = planMigrations(migrations, records);
 
   return {
@@ -219,92 +204,71 @@ export function normalizeTable(table = DEFAULT_TABLE): string {
   return table;
 }
 
-function dialectOf(sql: SQL): Dialect {
-  const adapter = (sql.options as { adapter?: string }).adapter ?? "postgres";
-
-  switch (adapter) {
-    case "postgres":
-    case "sqlite":
-      return adapter;
-    case "mysql":
-    case "mariadb":
-      return "mysql";
-    default:
-      throw new RatchetError(`unsupported Bun.SQL adapter "${adapter}".`);
-  }
-}
-
 /**
  * Runs `fn` while holding a lock that excludes other migrators. PostgreSQL and
- * MySQL use a session-level advisory lock on a reserved connection, which the
- * server releases on its own if the process dies. SQLite has no session lock;
- * each migration runs in a BEGIN IMMEDIATE transaction and re-checks the
- * metadata table instead, and a busy timeout makes writers wait their turn.
+ * MySQL use a session-level advisory lock, which the server releases on its
+ * own if the process dies. SQLite has no session lock; each migration runs in
+ * a BEGIN IMMEDIATE transaction and re-checks the metadata table instead, and
+ * a busy timeout makes writers wait their turn.
  */
-async function withMigrationLock<T>(
-  sql: SQL,
-  dialect: Dialect,
+function withMigrationLock<T>(
+  conn: Connection,
   table: string,
-  fn: (conn: SQL) => Promise<T>,
+  fn: (conn: Connection) => Promise<T>,
 ): Promise<T> {
-  if (dialect === "sqlite") {
-    return withSqliteBusyTimeout(sql, () => fn(sql));
-  }
-
-  const conn = await sql.reserve();
-  try {
-    if (dialect === "postgres") {
-      const key = postgresLockKey(table);
-      await conn`SELECT pg_advisory_lock(${key}::bigint)`;
-      try {
-        return await fn(conn);
-      } finally {
-        await conn`SELECT pg_advisory_unlock(${key}::bigint)`.catch(() => {});
+  return conn.session(async (session) => {
+    switch (session.dialect) {
+      case "postgres": {
+        const key = postgresLockKey(table);
+        await session.query`SELECT pg_advisory_lock(${key}::bigint)`;
+        try {
+          return await fn(session);
+        } finally {
+          await session.query`SELECT pg_advisory_unlock(${key}::bigint)`.catch(ignoreCleanupError);
+        }
       }
-    }
 
-    const [row] = await conn<{ acquired: number | null }[]>`
-      SELECT GET_LOCK(SHA2(CONCAT('ratchet:', IFNULL(DATABASE(), ''), ':', ${table}), 256), ${MYSQL_LOCK_TIMEOUT_SECONDS}) AS acquired
-    `;
-    if (Number(row?.acquired) !== 1) {
-      throw new RatchetError(`could not acquire the MySQL migration lock for "${table}".`);
+      case "mysql": {
+        const [row] = await session.query<{ acquired: number | null }>`
+          SELECT GET_LOCK(SHA2(CONCAT('ratchet:', IFNULL(DATABASE(), ''), ':', ${table}), 256), ${MYSQL_LOCK_TIMEOUT_SECONDS}) AS acquired
+        `;
+        if (Number(row?.acquired) !== 1) {
+          throw new RatchetError(`could not acquire the MySQL migration lock for "${table}".`);
+        }
+        try {
+          return await fn(session);
+        } finally {
+          await session.query`
+            SELECT RELEASE_LOCK(SHA2(CONCAT('ratchet:', IFNULL(DATABASE(), ''), ':', ${table}), 256))
+          `.catch(ignoreCleanupError);
+        }
+      }
+
+      case "sqlite":
+        return withSqliteBusyTimeout(session, () => fn(session));
     }
-    try {
-      return await fn(conn);
-    } finally {
-      await conn`
-        SELECT RELEASE_LOCK(SHA2(CONCAT('ratchet:', IFNULL(DATABASE(), ''), ':', ${table}), 256))
-      `.catch(() => {});
-    }
-  } finally {
-    conn.release();
-  }
+  });
 }
 
-async function withSqliteBusyTimeout<T>(sql: SQL, fn: () => Promise<T>): Promise<T> {
-  const [row] = await sql<{ timeout: number }[]>`PRAGMA busy_timeout`;
+async function withSqliteBusyTimeout<T>(conn: Connection, fn: () => Promise<T>): Promise<T> {
+  const [row] = await conn.query<{ timeout: number }>`PRAGMA busy_timeout`;
   if (Number(row?.timeout) > 0) {
     return fn();
   }
 
-  await sql.unsafe(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  await conn.run(`PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
   try {
     return await fn();
   } finally {
-    await sql.unsafe("PRAGMA busy_timeout = 0").catch(() => {});
+    await conn.run("PRAGMA busy_timeout = 0").catch(ignoreCleanupError);
   }
 }
 
 /** Returns false when another migrator recorded this file after we planned. */
-async function applyMigration(
-  conn: SQL,
-  dialect: Dialect,
-  table: string,
-  migration: Migration,
-): Promise<boolean> {
-  const run = async (tx: SQL): Promise<boolean> => {
-    const [existing] = await tx<{ checksum: string }[]>`
-      SELECT checksum FROM ${tx(table)} WHERE name = ${migration.name}
+function applyMigration(conn: Connection, table: string, migration: Migration): Promise<boolean> {
+  return conn.transaction(async (tx) => {
+    const [existing] = await tx.query<{ checksum: string }>`
+      SELECT checksum FROM ${new Identifier(table)} WHERE name = ${migration.name}
     `;
     if (existing) {
       if (!checksumMatches(existing.checksum, migration)) {
@@ -315,18 +279,16 @@ async function applyMigration(
       return false;
     }
 
-    for (const statement of statementsFor(dialect, migration.sql)) {
-      await tx.unsafe(statement).simple();
+    for (const statement of statementsFor(tx.dialect, migration.sql)) {
+      await tx.run(statement);
     }
 
-    await tx`
-      INSERT INTO ${tx(table)} (name, checksum)
+    await tx.query`
+      INSERT INTO ${new Identifier(table)} (name, checksum)
       VALUES (${migration.name}, ${migration.checksum})
     `;
     return true;
-  };
-
-  return dialect === "sqlite" ? conn.begin("immediate", run) : conn.begin(run);
+  });
 }
 
 function statementsFor(dialect: Dialect, sql: string): string[] {
@@ -337,22 +299,22 @@ function statementsFor(dialect: Dialect, sql: string): string[] {
   return containsSql(sql) ? [sql] : [];
 }
 
-async function tableExists(sql: SQL, dialect: Dialect, table: string): Promise<boolean> {
+async function tableExists(conn: Connection, table: string): Promise<boolean> {
   let rows: { present: unknown }[];
 
-  switch (dialect) {
+  switch (conn.dialect) {
     case "postgres":
-      rows = await sql`SELECT to_regclass(${table}) IS NOT NULL AS present`;
+      rows = await conn.query`SELECT to_regclass(${table}) IS NOT NULL AS present`;
       break;
     case "mysql":
-      rows = await sql`
+      rows = await conn.query`
         SELECT COUNT(*) > 0 AS present
         FROM information_schema.tables
         WHERE table_schema = DATABASE() AND table_name = ${table}
       `;
       break;
     case "sqlite":
-      rows = await sql`
+      rows = await conn.query`
         SELECT COUNT(*) > 0 AS present
         FROM sqlite_master
         WHERE type = 'table' AND name = ${table}
@@ -364,9 +326,9 @@ async function tableExists(sql: SQL, dialect: Dialect, table: string): Promise<b
   return present === true || Number(present) === 1;
 }
 
-async function readRecords(sql: SQL, table: string): Promise<MigrationRecord[]> {
-  const rows = await sql<{ name: string; checksum: string; applied_at: unknown }[]>`
-    SELECT name, checksum, applied_at FROM ${sql(table)}
+async function readRecords(conn: Connection, table: string): Promise<MigrationRecord[]> {
+  const rows = await conn.query<{ name: string; checksum: string; applied_at: unknown }>`
+    SELECT name, checksum, applied_at FROM ${new Identifier(table)}
   `;
   return rows
     .map((row) => ({ name: row.name, checksum: row.checksum, appliedAt: toDate(row.applied_at) }))

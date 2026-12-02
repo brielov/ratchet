@@ -2,7 +2,8 @@
 
 A small, strict, forward-only SQL migrator for `Bun.SQL`. Plain `.sql` files,
 applied in order, one transaction each, never twice. Works with every engine
-`Bun.SQL` supports: PostgreSQL, MySQL, MariaDB, and SQLite.
+`Bun.SQL` supports: PostgreSQL, MySQL, MariaDB, and SQLite. SQLite databases
+that need extensions can be migrated through a `bun:sqlite` `Database`.
 
 ## Install
 
@@ -10,7 +11,7 @@ ratchet is not published to npm. Install it directly from GitHub and pin to
 a tag:
 
 ```sh
-bun add github:brielov/ratchet#v0.4.0
+bun add github:brielov/ratchet#v0.5.0
 ```
 
 > Requires Bun 1.4.0 or newer. There is no Node fallback by design. Bun 1.3.x
@@ -44,6 +45,39 @@ It resolves to `{ applied, alreadyApplied }`, two lists of file names. It does
 It is safe to call `migrate` on every app start, from every instance at
 once: concurrent migrators wait for each other and each file runs exactly
 once.
+
+### SQLite extensions with `bun:sqlite`
+
+`Bun.SQL` cannot load SQLite extensions yet
+([oven-sh/bun#22063](https://github.com/oven-sh/bun/issues/22063)). If your
+schema needs one, load it on a `bun:sqlite` `Database` and pass that instead.
+`migrate` and `getMigrationStatus` accept either.
+
+```ts
+import { Database } from "bun:sqlite";
+import { migrate } from "ratchet";
+
+const db = new Database("app.db");
+try {
+  db.loadExtension("./vec0");
+  await migrate(db, "migrations");
+} finally {
+  db.close();
+}
+```
+
+Every guarantee below holds on both drivers. Two rules apply to
+`bun:sqlite`, because its calls block the thread:
+
+- Run `migrate` before the app uses the handle. ratchet awaits between
+  statements, so the app's own queries on the same `Database` could land
+  inside a migration's transaction.
+- Within one process, migrate through a single `Database` handle. Concurrent
+  `migrate` calls on that handle wait for each other; a second handle to the
+  same file would block the thread while waiting for the first. Separate
+  processes are fine.
+
+This is library-only. The CLI always connects through `Bun.SQL`.
 
 ### Status
 
@@ -141,8 +175,9 @@ Concurrent migrators are serialized:
   session advisory locks need a real session.
 - **SQLite**: ratchet splits files into statements with SQLite's own rules
   (including `CREATE TRIGGER ... BEGIN ... END;`) and runs them one at a time.
-  It has to, because Bun's SQLite adapter silently ignores errors from any
-  statement after the first in a multi-statement string.
+  It has to, because Bun.SQL's SQLite adapter silently ignores errors from any
+  statement after the first in a multi-statement string. `bun:sqlite` takes
+  the same path.
 
 ## CLI
 
@@ -176,8 +211,9 @@ ratchet calls `new SQL()` and lets Bun pick up `DATABASE_URL`, `POSTGRES_URL`,
   `ratchet create <name>`.
 - `ratchet drop` is gone. Reset development databases with your database's
   own tooling.
-- `bun:sqlite` `Database` connections, `--sqlite-extension` and
-  `--sqlite-library` are gone. Pass a `Bun.SQL` instance.
+- `--sqlite-extension` and `--sqlite-library` are gone. To migrate with
+  extensions, pass a `bun:sqlite` `Database` to `migrate` from your own code
+  (see [SQLite extensions](#sqlite-extensions-with-bunsqlite)).
 - `ratchet create` requires a name.
 - Files must be named `<version>_<name>.sql`, and duplicate versions are
   rejected.

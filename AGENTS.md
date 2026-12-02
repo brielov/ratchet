@@ -4,15 +4,18 @@ Guidance for agents working in this repository.
 
 ## Project
 
-`ratchet` is a small, strict, forward-only SQL migrator for `Bun.SQL`.
+`ratchet` is a small, strict, forward-only SQL migrator for `Bun.SQL`, with `bun:sqlite` accepted for SQLite extensions.
 
 The design goal is deliberately narrow:
 
 - forward-only `.sql` migrations, no rollback/down support
-- library entrypoints: `migrate(sql, directory?, options?)` and `getMigrationStatus(sql, directory?, options?)`
+- library entrypoints: `migrate(db, directory?, options?)` and `getMigrationStatus(db, directory?, options?)`, where `db` is a `Bun.SQL` client or a `bun:sqlite` `Database`
 - one CLI with three commands: `create`, `up`, `status`
-- `Bun.SQL` only: no `bun:sqlite` `Database`, no other drivers, no runtime support outside Bun
+- two drivers: `Bun.SQL`, and `bun:sqlite` `Database` for one reason only: `Bun.SQL` cannot load SQLite extensions ([oven-sh/bun#22063](https://github.com/oven-sh/bun/issues/22063)). No other drivers, no runtime support outside Bun.
+- `bun:sqlite` is library-only. No CLI flags for it; 0.3 had `--sqlite-extension`/`--sqlite-library` and they were removed in 0.4. When #22063 ships, prefer dropping `bun:sqlite` over growing it.
 - dialect branches only where `Bun.SQL` or the database forces them (locking, table existence, SQLite statement splitting)
+
+Version 0.3 supported `bun:sqlite` by checking the driver inside each function, with different transaction and execution paths, and 0.4 removed it. It came back behind `src/connection.ts` on one condition: the driver is chosen once, by `connectionOf`, and nothing outside that file may branch on the driver. Keep it that way.
 
 Before changing SQL behavior, read Bun's SQL typings in `node_modules/bun-types/sql.d.ts` or <https://bun.com/docs/runtime/sql>, and probe the real behavior on every engine. Do not guess how `Bun.SQL` behaves; several behaviors below were found by probing, not documented.
 
@@ -26,10 +29,12 @@ Before changing SQL behavior, read Bun's SQL typings in `node_modules/bun-types/
 ## Layout
 
 - `src/index.ts`: public library exports. Keep the surface small.
-- `src/migrator.ts`: file loading, planning, locking, applying, status, `create`.
+- `src/errors.ts`: `RatchetError` and `MigrationError`.
+- `src/connection.ts`: the `Connection` seam (`query` tag, `run`, `transaction`, `session`) over `Bun.SQL` and `bun:sqlite`. The only file that knows which driver it has.
+- `src/migrator.ts`: file loading, planning, locking, applying, status, `create`. Talks to the database only through `Connection` and branches only on `dialect`.
 - `src/statements.ts`: SQLite statement splitter (port of `sqlite3_complete`) and the blank/comment-only check.
 - `src/cli.ts`: executable CLI and argument parsing.
-- `src/*.test.ts`: `bun:test` suites. `migrator.test.ts` runs every integration test against each configured database.
+- `src/*.test.ts`: `bun:test` suites. `migrator.test.ts` runs every integration test against each configured database, SQLite through both drivers.
 
 ## Migration Semantics
 
@@ -46,6 +51,7 @@ Preserve these rules unless the user explicitly changes the product direction:
 - SQLite files are split into statements and run one at a time. Bun's SQLite adapter (verified on 1.4.3) silently ignores runtime errors from any statement after the first in a multi-statement string. PostgreSQL and MySQL run the whole file as one simple query.
 - Minimum Bun is 1.4.0: on 1.3.x a migration that fails inside `begin` on a reserved connection also surfaces the database error as an unhandled rejection. To check another Bun version, install it with `bun add bun@<version>` in a scratch directory and run that binary's `bun test` with the database env vars set.
 - MariaDB rejects `GET_LOCK(name, -1)` (returns NULL), so the lock uses a long finite timeout.
+- `bun:sqlite` is synchronous. Its transaction is a hand-written `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK`, and sessions on one `Database` are queued in-process so two `migrate` calls on it cannot interleave inside one transaction. A second handle to the same file in the same process is unsupported: its synchronous busy wait blocks the event loop that has to finish the lock holder's transaction. Unlike `Bun.SQL`'s adapter, it does report errors from later statements in a multi-statement string (verified on 1.4.5); files are still split so both SQLite drivers share one path.
 
 ## CLI Conventions
 

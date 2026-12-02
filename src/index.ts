@@ -1,4 +1,5 @@
-export { getMigrationStatus, migrate, MigrationError, RatchetError } from "./migrator.ts";
+export { MigrationError, RatchetError } from "./errors.ts";
+export { getMigrationStatus, migrate } from "./migrator.ts";
 export type {
   ChangedMigration,
   MigrateOptions,

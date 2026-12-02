@@ -8,9 +8,9 @@ import {
   DEFAULT_TABLE,
   getMigrationStatus,
   migrate,
-  MigrationError,
   type MigrationStatus,
 } from "./migrator.ts";
+import { MigrationError } from "./errors.ts";
 
 type CliConfig = {
   command?: string;

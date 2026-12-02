@@ -1,10 +1,11 @@
 {
   "name": "ratchet",
-  "version": "0.4.0",
-  "description": "A small, strict, forward-only SQL migrator for Bun.SQL (PostgreSQL, MySQL, MariaDB, SQLite).",
+  "version": "0.5.0",
+  "description": "A small, strict, forward-only SQL migrator for Bun.SQL (PostgreSQL, MySQL, MariaDB, SQLite) and bun:sqlite.",
   "keywords": [
     "bun",
     "bun.sql",
+    "bun:sqlite",
     "mariadb",
     "migrate",
     "migration",
@@ -29,6 +30,8 @@
   },
   "files": [
     "src/index.ts",
+    "src/connection.ts",
+    "src/errors.ts",
     "src/migrator.ts",
     "src/statements.ts",
     "src/cli.ts",

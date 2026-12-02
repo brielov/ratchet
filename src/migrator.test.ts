@@ -1,20 +1,22 @@
 import { SQL } from "bun";
+import { Database, SQLiteError } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MigrationError, RatchetError } from "./errors.ts";
 import {
   createMigrationFile,
   getMigrationStatus,
   migrate,
-  MigrationError,
   normalizeTable,
-  RatchetError,
   slugifyMigrationName,
 } from "./migrator.ts";
 
-// SQLite always runs. The others run when a URL to a disposable database is
-// provided; every table in it is dropped before each test.
+// SQLite always runs, once through Bun.SQL and once through bun:sqlite. The
+// others run when a URL to a disposable database is provided; every table in
+// it is dropped before each test. Each test migrates through the target's own
+// handle and inspects the result through a separate Bun.SQL client.
 //   RATCHET_TEST_POSTGRES_URL=postgres://postgres:ratchet@127.0.0.1:54329/ratchet
 //   RATCHET_TEST_MYSQL_URL=mysql://root:ratchet@127.0.0.1:53306/ratchet?sslmode=require
 //   RATCHET_TEST_MARIADB_URL=mysql://root:ratchet@127.0.0.1:53307/ratchet
@@ -23,23 +25,37 @@ type Target = {
   name: string;
   dialect: "sqlite" | "postgres" | "mysql";
   url: () => string;
+  open: () => SQL | Database;
   reset: () => Promise<void>;
   sleep: string;
+  errorClass: typeof SQL.SQLError | typeof SQLiteError;
 };
 
 const tempDirectories: string[] = [];
-let sqliteUrl = "";
+let sqlitePath = "";
+
+const sqliteTarget = {
+  dialect: "sqlite",
+  url: () => `sqlite://${sqlitePath}`,
+  reset: async () => {
+    sqlitePath = join(await tempDirectory(), "app.db");
+  },
+  sleep:
+    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 300000) SELECT COUNT(*) FROM n;",
+} as const;
 
 const targets: Target[] = [
   {
+    ...sqliteTarget,
     name: "sqlite",
-    dialect: "sqlite",
-    url: () => sqliteUrl,
-    reset: async () => {
-      sqliteUrl = `sqlite://${join(await tempDirectory(), "app.db")}`;
-    },
-    sleep:
-      "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 300000) SELECT COUNT(*) FROM n;",
+    open: () => new SQL(sqliteTarget.url()),
+    errorClass: SQL.SQLError,
+  },
+  {
+    ...sqliteTarget,
+    name: "bun:sqlite",
+    open: () => new Database(sqlitePath),
+    errorClass: SQLiteError,
   },
 ];
 
@@ -49,6 +65,8 @@ if (postgresUrl) {
     name: "postgres",
     dialect: "postgres",
     url: () => postgresUrl,
+    open: () => new SQL(postgresUrl),
+    errorClass: SQL.SQLError,
     reset: () =>
       withSql(postgresUrl, (sql) =>
         sql.unsafe("DROP SCHEMA public CASCADE; CREATE SCHEMA public;").simple(),
@@ -69,6 +87,8 @@ for (const [name, url] of [
     name,
     dialect: "mysql",
     url: () => url,
+    open: () => new SQL(url),
+    errorClass: SQL.SQLError,
     reset: () =>
       withSql(url, async (sql) => {
         const reserved = await sql.reserve();
@@ -97,16 +117,19 @@ afterEach(async () => {
 
 for (const target of targets) {
   describe(target.name, () => {
+    let db: SQL | Database;
     let sql: SQL;
     let directory: string;
 
     beforeEach(async () => {
       await target.reset();
+      db = target.open();
       sql = new SQL(target.url());
       directory = await tempDirectory();
     });
 
     afterEach(async () => {
+      await db.close();
       await sql.close();
     });
 
@@ -117,11 +140,11 @@ for (const target of targets) {
           "CREATE TABLE widgets (id INT PRIMARY KEY);\nINSERT INTO widgets (id) VALUES (1);",
       });
 
-      const first = await migrate(sql, directory);
+      const first = await migrate(db, directory);
       expect(first.applied).toEqual(["9_first.sql", "10_second.sql"]);
       expect(first.alreadyApplied).toEqual([]);
 
-      const second = await migrate(sql, directory);
+      const second = await migrate(db, directory);
       expect(second.applied).toEqual([]);
       expect(second.alreadyApplied).toEqual(["9_first.sql", "10_second.sql"]);
 
@@ -132,7 +155,7 @@ for (const target of targets) {
     test("creates the metadata table under a custom name", async () => {
       await writeMigrations(directory, { "0001_init.sql": "CREATE TABLE widgets (id INT);" });
 
-      const result = await migrate(sql, directory, { table: "schema_history" });
+      const result = await migrate(db, directory, { table: "schema_history" });
 
       expect(result.applied).toEqual(["0001_init.sql"]);
       expect(await recordNames(sql, "schema_history")).toEqual(["0001_init.sql"]);
@@ -145,7 +168,7 @@ for (const target of targets) {
         "0003_comments.sql": "-- nothing to do yet\n/* still nothing */\n",
       });
 
-      const result = await migrate(sql, directory);
+      const result = await migrate(db, directory);
 
       expect(result.applied).toEqual([
         "0001_blank.sql",
@@ -163,34 +186,34 @@ for (const target of targets) {
         "0003_never.sql": "INSERT INTO widgets (id) VALUES (30);",
       });
 
-      const error = await migrate(sql, directory).catch((caught: unknown) => caught);
+      const error = await migrate(db, directory).catch((caught: unknown) => caught);
 
       expect(error).toBeInstanceOf(MigrationError);
       const failure = error as MigrationError;
       expect(failure.migration).toBe("0002_dupe.sql");
       expect(failure.applied).toEqual(["0001_table.sql"]);
       expect(failure.message).toContain("0002_dupe.sql");
-      expect(failure.cause).toBeInstanceOf(SQL.SQLError);
+      expect(failure.cause).toBeInstanceOf(target.errorClass);
       expect(await ids(sql, "widgets")).toEqual([]);
       expect(await recordNames(sql)).toEqual(["0001_table.sql"]);
 
       // The failed file was never recorded, so it can be fixed and retried.
       await Bun.write(join(directory, "0002_dupe.sql"), "INSERT INTO widgets (id) VALUES (10);");
-      const retry = await migrate(sql, directory);
+      const retry = await migrate(db, directory);
       expect(retry.applied).toEqual(["0002_dupe.sql", "0003_never.sql"]);
       expect(await ids(sql, "widgets")).toEqual([10, 30]);
     });
 
     test("rejects a changed applied migration before running anything", async () => {
       await writeMigrations(directory, { "0001_table.sql": "CREATE TABLE widgets (id INT);" });
-      await migrate(sql, directory);
+      await migrate(db, directory);
 
       await writeMigrations(directory, {
         "0001_table.sql": "CREATE TABLE widgets (id INT, name TEXT);",
         "0002_insert.sql": "INSERT INTO widgets (id) VALUES (1);",
       });
 
-      await expectRatchetError(migrate(sql, directory), ["checksum mismatch", "0001_table.sql"]);
+      await expectRatchetError(migrate(db, directory), ["checksum mismatch", "0001_table.sql"]);
       expect(await ids(sql, "widgets")).toEqual([]);
     });
 
@@ -198,14 +221,14 @@ for (const target of targets) {
       await writeMigrations(directory, {
         "0001_table.sql": "CREATE TABLE widgets (id INT);\nINSERT INTO widgets (id) VALUES (1);\n",
       });
-      await migrate(sql, directory);
+      await migrate(db, directory);
 
       await writeMigrations(directory, {
         "0001_table.sql":
           "﻿CREATE TABLE widgets (id INT);\r\nINSERT INTO widgets (id) VALUES (1);\r\n",
       });
 
-      const result = await migrate(sql, directory);
+      const result = await migrate(db, directory);
       expect(result.alreadyApplied).toEqual(["0001_table.sql"]);
     });
 
@@ -235,7 +258,7 @@ for (const target of targets) {
       await writeMigrations(directory, {
         "0002_insert.sql": "INSERT INTO widgets (id) VALUES (1);",
       });
-      const result = await migrate(sql, directory);
+      const result = await migrate(db, directory);
 
       expect(result.alreadyApplied).toEqual(["0000_ratchet.sql", "0001_table.sql"]);
       expect(result.applied).toEqual(["0002_insert.sql"]);
@@ -248,7 +271,7 @@ for (const target of targets) {
         "0001_table.sql": "CREATE TABLE widgets (id INT);",
       });
 
-      const result = await migrate(sql, directory);
+      const result = await migrate(db, directory);
       expect(result.applied).toEqual(["0000_ratchet.sql", "0001_table.sql"]);
     });
 
@@ -257,18 +280,18 @@ for (const target of targets) {
         "0001_table.sql": "CREATE TABLE widgets (id INT);",
         "0002_insert.sql": "INSERT INTO widgets (id) VALUES (1);",
       });
-      await migrate(sql, directory);
+      await migrate(db, directory);
       await rm(join(directory, "0001_table.sql"));
 
-      await expectRatchetError(migrate(sql, directory), ["file missing", "0001_table.sql"]);
+      await expectRatchetError(migrate(db, directory), ["file missing", "0001_table.sql"]);
     });
 
     test("rejects a pending migration that sorts before an applied one", async () => {
       await writeMigrations(directory, { "0002_table.sql": "CREATE TABLE widgets (id INT);" });
-      await migrate(sql, directory);
+      await migrate(db, directory);
       await writeMigrations(directory, { "0001_late.sql": "CREATE TABLE late (id INT);" });
 
-      await expectRatchetError(migrate(sql, directory), [
+      await expectRatchetError(migrate(db, directory), [
         "sorts before applied migration 0002_table.sql",
         "0001_late.sql",
       ]);
@@ -284,11 +307,15 @@ for (const target of targets) {
       }
       await writeMigrations(directory, files);
 
-      const others = [new SQL(target.url()), new SQL(target.url()), new SQL(target.url())];
+      // bun:sqlite blocks the thread while it waits for a lock, so a second
+      // handle in this process would stall the transaction it waits on. Its
+      // migrators share one handle instead, the way an app shares its Database.
+      const handles =
+        target.name === "bun:sqlite"
+          ? [db, db, db, db]
+          : [db, target.open(), target.open(), target.open()];
       try {
-        const results = await Promise.all(
-          [sql, ...others].map((connection) => migrate(connection, directory)),
-        );
+        const results = await Promise.all(handles.map((handle) => migrate(handle, directory)));
 
         const applied = results.flatMap((result) => result.applied).sort();
         expect(applied).toEqual(Object.keys(files).sort());
@@ -301,7 +328,8 @@ for (const target of targets) {
         const hits = await sql<{ count: number }[]>`SELECT COUNT(*) AS count FROM hits`;
         expect(Number(hits[0]?.count)).toBe(7);
       } finally {
-        await Promise.all(others.map((connection) => connection.close()));
+        const others = handles.filter((handle) => handle !== db);
+        await Promise.all(others.map(async (handle) => handle.close()));
       }
     });
 
@@ -312,7 +340,7 @@ for (const target of targets) {
         "0004_gone.sql": "SELECT 1;",
       });
 
-      const fresh = await getMigrationStatus(sql, directory);
+      const fresh = await getMigrationStatus(db, directory);
       expect(fresh.records).toEqual([]);
       expect(fresh.pending.map((file) => file.name)).toEqual([
         "0002_table.sql",
@@ -326,7 +354,7 @@ for (const target of targets) {
       );
       expect(read).toBe("missing");
 
-      await migrate(sql, directory);
+      await migrate(db, directory);
       await writeMigrations(directory, {
         "0001_late.sql": "SELECT 1;",
         "0003_changed.sql": "SELECT 2;",
@@ -334,7 +362,7 @@ for (const target of targets) {
       });
       await rm(join(directory, "0004_gone.sql"));
 
-      const status = await getMigrationStatus(sql, directory);
+      const status = await getMigrationStatus(db, directory);
       expect(status.records.map((record) => record.name)).toEqual([
         "0002_table.sql",
         "0003_changed.sql",
@@ -363,12 +391,15 @@ for (const target of targets) {
         }
         await writeMigrations(directory, files);
 
+        const open =
+          target.name === "bun:sqlite"
+            ? `new (await import("bun:sqlite")).Database(${JSON.stringify(sqlitePath)})`
+            : `new (await import("bun")).SQL(${JSON.stringify(target.url())})`;
         const script = `
-          import { SQL } from "bun";
           import { migrate } from ${JSON.stringify(join(import.meta.dir, "migrator.ts"))};
-          const sql = new SQL(${JSON.stringify(target.url())});
-          const result = await migrate(sql, ${JSON.stringify(directory)});
-          await sql.close();
+          const db = ${open};
+          const result = await migrate(db, ${JSON.stringify(directory)});
+          await db.close();
           console.log(JSON.stringify(result.applied));
         `;
         const children = Array.from({ length: 4 }, () =>
@@ -405,7 +436,7 @@ END;
 INSERT INTO widgets (id) VALUES (1);`,
         });
 
-        await migrate(sql, directory);
+        await migrate(db, directory);
         expect(await ids(sql, "audit")).toEqual([1, 101]);
       });
     }
@@ -423,7 +454,7 @@ $$ LANGUAGE plpgsql;
 SELECT add_widget(1);`,
         });
 
-        await migrate(sql, directory);
+        await migrate(db, directory);
         expect(await ids(sql, "widgets")).toEqual([1, 101]);
       });
     }
@@ -441,7 +472,7 @@ END;
 INSERT INTO widgets (id) VALUES (1);`,
         });
 
-        await migrate(sql, directory);
+        await migrate(db, directory);
         expect(await ids(sql, "audit")).toEqual([1, 101]);
       });
 
@@ -450,7 +481,7 @@ INSERT INTO widgets (id) VALUES (1);`,
           "0001_bad.sql": "CREATE TABLE widgets (id INT);\nSELECT * FROM nope;",
         });
 
-        await expectRatchetError(migrate(sql, directory), ["0001_bad.sql", "implicitly"]);
+        await expectRatchetError(migrate(db, directory), ["0001_bad.sql", "implicitly"]);
       });
     }
   });
