@@ -334,6 +334,21 @@ for (const target of targets) {
       }
     });
 
+    test("status checks pending versions against missing applied files too", async () => {
+      await writeMigrations(directory, { "10_gone.sql": "SELECT 1;" });
+      await migrate(db, directory);
+      await rm(join(directory, "10_gone.sql"));
+      await writeMigrations(directory, {
+        "9_late.sql": "SELECT 2;",
+        "11_next.sql": "SELECT 3;",
+      });
+
+      const status = await getMigrationStatus(db, directory);
+      expect(status.missing.map((record) => record.name)).toEqual(["10_gone.sql"]);
+      expect(status.outOfOrder.map((file) => file.name)).toEqual(["9_late.sql"]);
+      expect(status.pending.map((file) => file.name)).toEqual(["9_late.sql", "11_next.sql"]);
+    });
+
     test("status is read-only and reports every problem migrate would refuse", async () => {
       await writeMigrations(directory, {
         "0002_table.sql": "CREATE TABLE widgets (id INT);",
