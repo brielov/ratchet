@@ -66,3 +66,10 @@ test("containsSql ignores whitespace, comments, and bare semicolons", () => {
   expect(containsSql("-- nothing here\n/* or here */ ;\n-- end")).toBe(false);
   expect(containsSql("-- comment\nSELECT 1")).toBe(true);
 });
+
+test("only executable comments at token boundaries need a MySQL server", () => {
+  expect(containsSql("/*! SELECT 1 */;", "postgres")).toBe(false);
+  expect(containsSql("-- /*! SELECT 1 */\n/* ordinary */", "mysql")).toBe(false);
+  expect(containsSql("/* ordinary */ /*!40101 SELECT 1 */;", "mysql")).toBe(true);
+  expect(containsSql("/*M! SELECT 1 */;", "mysql")).toBe(true);
+});

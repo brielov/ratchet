@@ -461,6 +461,28 @@ SELECT add_widget(1);`,
     }
 
     if (target.dialect === "mysql") {
+      test("runs migrations made entirely of executable comments exactly once", async () => {
+        await writeMigrations(directory, {
+          "0001_table.sql": "CREATE TABLE widgets (id INT);",
+          "0002_mysql.sql":
+            "-- Insert the initial row\n/*!40101 INSERT INTO widgets VALUES (1) */;",
+          "0003_mariadb.sql": "/* migration */\n/*M! INSERT INTO widgets VALUES (2) */;",
+        });
+
+        await migrate(db, directory);
+        expect((await migrate(db, directory)).applied).toEqual([]);
+        expect(await ids(sql, "widgets")).toEqual(target.name === "mariadb" ? [1, 2] : [1]);
+      });
+
+      test("does not record an executable comment whose SQL fails", async () => {
+        await writeMigrations(directory, {
+          "0001_bad.sql": "/*! INSERT INTO missing_table VALUES (1) */;",
+        });
+
+        await expectRatchetError(migrate(db, directory), ["0001_bad.sql"]);
+        expect(await recordNames(sql)).toEqual([]);
+      });
+
       test("runs compound trigger bodies without DELIMITER", async () => {
         await writeMigrations(directory, {
           "0001_trigger.sql": `CREATE TABLE widgets (id INT PRIMARY KEY);

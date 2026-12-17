@@ -94,11 +94,15 @@ export function splitSqliteStatements(sql: string): string[] {
   return statements;
 }
 
-/** True when the script contains anything other than whitespace and comments. */
-export function containsSql(sql: string): boolean {
+/** True when the server needs to evaluate the script. */
+export function containsSql(sql: string, dialect: "postgres" | "mysql" = "postgres"): boolean {
   let index = 0;
 
   while (index < sql.length) {
+    // Let the server decide which executable comments apply to its engine and version.
+    if (dialect === "mysql" && (sql.startsWith("/*!", index) || sql.startsWith("/*M!", index))) {
+      return true;
+    }
     const [token, end] = scanToken(sql, index);
     if (token !== WS && token !== SEMI) {
       return true;

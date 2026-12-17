@@ -137,7 +137,9 @@ Connection errors and the like are not wrapped and bubble up unchanged.
   with the same version (`0003_a.sql` and `0003_b.sql`, a classic merge
   result) are an error.
 - A file may contain any number of statements. Blank and comment-only files
-  are valid no-ops and are still recorded.
+  are valid no-ops and are still recorded. MySQL and MariaDB receive
+  executable comments (`/*! ... */` and `/*M! ... */`) even when they are the
+  only statements in a file. The server decides which ones apply.
 - Do not put `BEGIN`/`COMMIT` in a file; ratchet wraps each file in its own
   transaction.
 

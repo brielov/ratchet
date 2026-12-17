@@ -297,7 +297,7 @@ function statementsFor(dialect: Dialect, sql: string): string[] {
     return splitSqliteStatements(sql);
   }
 
-  return containsSql(sql) ? [sql] : [];
+  return containsSql(sql, dialect) ? [sql] : [];
 }
 
 async function tableExists(conn: Connection, table: string): Promise<boolean> {
