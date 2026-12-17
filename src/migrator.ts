@@ -340,17 +340,27 @@ function planMigrations(migrations: Migration[], records: MigrationRecord[]): Pl
   const recordsByName = new Map(records.map((record) => [record.name, record]));
   const names = new Set(migrations.map((migration) => migration.name));
   const plan: Plan = { done: [], pending: [], changed: [], missing: [], outOfOrder: [] };
-  let latestApplied: bigint | undefined;
+  // An applied version still sets the ordering boundary when its file is missing.
+  let latestApplied = -1n;
+  for (const record of records) {
+    if (!names.has(record.name)) {
+      plan.missing.push(record);
+    }
+    const match = FILE_PATTERN.exec(record.name);
+    if (match) {
+      const version = BigInt(match[1]!);
+      if (version > latestApplied) latestApplied = version;
+    }
+  }
 
   for (const migration of migrations) {
     const record = recordsByName.get(migration.name);
 
     if (!record) {
       plan.pending.push(migration);
+      if (migration.version < latestApplied) plan.outOfOrder.push(migration);
       continue;
     }
-
-    latestApplied = migration.version;
 
     if (checksumMatches(record.checksum, migration)) {
       plan.done.push(migration);
@@ -363,12 +373,6 @@ function planMigrations(migrations: Migration[], records: MigrationRecord[]): Pl
     }
   }
 
-  if (latestApplied !== undefined) {
-    const latest = latestApplied;
-    plan.outOfOrder = plan.pending.filter((migration) => migration.version < latest);
-  }
-
-  plan.missing = records.filter((record) => !names.has(record.name));
   return plan;
 }
 
